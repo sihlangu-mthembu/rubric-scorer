@@ -3,7 +3,30 @@
 {% block content %}
 <h1>Results: {{ batch.name }}</h1>
 <p class="muted">{{ total_scores }} scores from {{ reviewers|length }} reviewer{{ '' if reviewers|length == 1 else 's' }} ·
-  <a href="{{ url_for('batches.export', batch_id=batch.id) }}">Export CSV</a></p>
+  <a href="{{ url_for('batches.export', batch_id=batch.id) }}">Export CSV</a> ·
+  <a href="{{ url_for('batches.results_json', batch_id=batch.id) }}">JSON</a></p>
+
+{% if summary.krippendorff_alpha is not none %}
+<section class="card">
+  <h2>Multi-reviewer summary</h2>
+  <p>
+    <strong>Krippendorff's alpha:</strong> {{ '%.3f' % summary.krippendorff_alpha }}
+    <span class="muted">({{ summary.alpha_band }}, {{ summary.multi_rated_items }} multi-rated items)</span>
+    {% if summary.fleiss_kappa is not none %}
+      · <strong>Fleiss' kappa:</strong> {{ '%.3f' % summary.fleiss_kappa }}
+    {% endif %}
+    {% if summary.mean_gwet_ac1 is not none %}
+      · <strong>Mean Gwet's AC1:</strong> {{ '%.3f' % summary.mean_gwet_ac1 }}
+    {% endif %}
+  </p>
+  {% if summary.paradox_pairs %}
+  <div class="flash">
+    <strong>Kappa prevalence paradox detected</strong> on {{ summary.paradox_pairs|join(', ') }}:
+    raw agreement is high (&ge;70%) while Cohen's kappa trails Gwet's AC1 by &ge;0.15 due to class imbalance.
+  </div>
+  {% endif %}
+</section>
+{% endif %}
 
 <div class="columns">
   <section class="card">
@@ -11,19 +34,20 @@
     {% if pairs %}
     <div class="table-wrap">
     <table>
-      <thead><tr><th>Pair</th><th>Shared items</th><th>Agreement</th><th>Cohen's kappa</th></tr></thead>
+      <thead><tr><th>Pair</th><th>Shared items</th><th>Agreement</th><th>Cohen's kappa (95% CI)</th><th>Gwet's AC1</th></tr></thead>
       <tbody>
       {% for p in pairs %}
         <tr>
           <td>{{ p.pair }}</td><td>{{ p.shared }}</td>
           <td>{{ '%.0f' % (100 * p.agreement) }}%</td>
-          <td>{{ '%.2f' % p.kappa }} <span class="muted">({{ p.band }})</span></td>
+          <td>{{ '%.2f' % p.kappa }} <span class="muted">[{{ '%.2f' % p.kappa_ci_low }}, {{ '%.2f' % p.kappa_ci_high }}] ({{ p.band }})</span></td>
+          <td>{{ '%.2f' % p.gwet_ac1 }}{% if p.paradox_warning %} <span class="pill">paradox</span>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table>
     </div>
-    <p class="muted">Kappa corrects raw agreement for the agreement expected by chance (Landis &amp; Koch bands).</p>
+    <p class="muted">Kappa corrects raw agreement for chance (Landis &amp; Koch bands); Gwet's AC1 remains stable under skewed label prevalence.</p>
     {% else %}
       <p class="muted">Agreement appears once two reviewers have scored at least two of the same items.</p>
     {% endif %}
@@ -45,15 +69,27 @@
 <section class="card">
   <h2>Disagreements to adjudicate ({{ disagreements|length }})</h2>
   {% if disagreements %}
+  <p class="muted">Ranked by safety/high-risk label first, then distinct label count and quality score spread.</p>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>Item</th><th>Prompt</th>{% for r in reviewers %}<th>{{ r }}</th>{% endfor %}</tr></thead>
+    <thead><tr><th>Priority</th><th>Item</th><th>Prompt</th>{% for r in reviewers %}<th>{{ r }}</th>{% endfor %}<th>Adjudicate</th></tr></thead>
     <tbody>
     {% for d in disagreements %}
       <tr>
+        <td><span class="pill">{{ d.priority }}</span></td>
         <td><a href="{{ url_for('batches.score', item_id=d.item_id) }}">{{ d.item_id }}</a></td>
         <td class="clip">{{ d.prompt }}</td>
         {% for r in reviewers %}<td>{{ d.labels.get(r, '—') }}</td>{% endfor %}
+        <td>
+          <form method="post" action="{{ url_for('batches.adjudicate', item_id=d.item_id) }}" class="inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <select name="final_label" aria-label="Gold label for item {{ d.item_id }}">
+              {% for cat in categories %}<option value="{{ cat }}">{{ cat }}</option>{% endfor %}
+            </select>
+            <input type="text" name="note" placeholder="Optional note" aria-label="Adjudication note">
+            <button type="submit">Resolve</button>
+          </form>
+        </td>
       </tr>
     {% endfor %}
     </tbody>
@@ -63,4 +99,26 @@
     <p class="muted">None so far.</p>
   {% endif %}
 </section>
+
+{% if adjudicated %}
+<section class="card">
+  <h2>Adjudicated items ({{ adjudicated|length }})</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Item</th><th>Prompt</th><th>Gold label</th><th>Note</th><th>By</th></tr></thead>
+    <tbody>
+    {% for a in adjudicated %}
+      <tr>
+        <td><a href="{{ url_for('batches.score', item_id=a.item_id) }}">{{ a.item_id }}</a></td>
+        <td class="clip">{{ a.prompt }}</td>
+        <td><span class="pill">{{ a.adjudicated_label }}</span></td>
+        <td>{{ a.adjudication_note or '—' }}</td>
+        <td>{{ a.adjudicated_by }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endif %}
 {% endblock %}

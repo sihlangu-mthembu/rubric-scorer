@@ -1,8 +1,10 @@
 """SQLite database: connection per request, schema, and command-line helpers."""
 
 import csv
+import os
 import pathlib
 import sqlite3
+import threading
 
 import click
 from flask import current_app, g
@@ -38,23 +40,122 @@ CREATE TABLE IF NOT EXISTS scores (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (item_id, user_id)            -- one score per reviewer per item
 );
+CREATE TABLE IF NOT EXISTS adjudications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER UNIQUE NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    final_label TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    adjudicated_by INTEGER NOT NULL REFERENCES users(id),
+    adjudicated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_items_batch_id ON items(batch_id, id);
+CREATE INDEX IF NOT EXISTS idx_scores_item_id ON scores(item_id);
+CREATE INDEX IF NOT EXISTS idx_scores_user_item ON scores(user_id, item_id);
+CREATE INDEX IF NOT EXISTS idx_adjudications_item_id ON adjudications(item_id);
 """
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: dict[str, tuple[int, int, int]] = {}
+
+
+def _ensure_schema(conn: sqlite3.Connection, db_path: str) -> None:
+    """Initialise tables and indexes once per database file instead of on every request."""
+    if db_path == ":memory:":
+        conn.executescript(SCHEMA)
+        return
+
+    abs_path = os.path.abspath(db_path)
+    st = os.stat(abs_path)
+    file_id = (st.st_dev, st.st_ino, st.st_ctime_ns)
+    if st.st_size > 0 and _INITIALIZED_DBS.get(abs_path) == file_id:
+        return
+
+    with _INIT_LOCK:
+        st2 = os.stat(abs_path)
+        file_id2 = (st2.st_dev, st2.st_ino, st2.st_ctime_ns)
+        if st2.st_size > 0 and _INITIALIZED_DBS.get(abs_path) == file_id2:
+            return
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(SCHEMA)
+        st3 = os.stat(abs_path)
+        _INITIALIZED_DBS[abs_path] = (st3.st_dev, st3.st_ino, st3.st_ctime_ns)
+
+
+class _ConnectionPool:
+    """One persistent SQLite connection per worker thread, closed cleanly on pool shutdown."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conns: dict[tuple[int, str], sqlite3.Connection] = {}
+
+    def get(self, db_path: str) -> sqlite3.Connection:
+        tid = threading.get_ident()
+        key = (tid, db_path)
+        conn = self._conns.get(key)
+        if conn is not None:
+            return conn
+        conn = sqlite3.connect(db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if db_path != ":memory:":
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
+        _ensure_schema(conn, db_path)
+        with self._lock:
+            self._conns[key] = conn
+        return conn
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = list(self._conns.values())
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self) -> None:
+        self.close_all()
 
 
 def get_db() -> sqlite3.Connection:
-    """One connection per request, stored on Flask's `g` and closed at the end."""
+    """Thread-pooled SQLite connection bound to the current app and request context."""
     if "db" not in g:
-        g.db = sqlite3.connect(current_app.config["DATABASE"])
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
-        g.db.executescript(SCHEMA)
+        db_path = str(current_app.config["DATABASE"])
+        pool: _ConnectionPool | None = current_app.extensions.get("rubric_db_pool")
+        if pool is not None:
+            g.db = pool.get(db_path)
+            g._db_pooled = True
+        else:
+            conn = sqlite3.connect(db_path, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            _ensure_schema(conn, db_path)
+            g.db = conn
+            g._db_pooled = False
     return g.db
 
 
 def close_db(_exc=None) -> None:
     db = g.pop("db", None)
+    pooled = g.pop("_db_pooled", False)
     if db is not None:
-        db.close()
+        if pooled:
+            if db.in_transaction:
+                db.rollback()
+        else:
+            db.close()
+
+
+def close_db_pool(app=None) -> None:
+    """Close all thread-local pooled connections for an app (useful before unlinking DB files)."""
+    target = app if app is not None else current_app
+    pool: _ConnectionPool | None = target.extensions.get("rubric_db_pool")
+    if pool is not None:
+        pool.close_all()
 
 
 def create_batch(name: str, labels: list[str], rows: list[dict], user_id: int) -> int:
@@ -119,6 +220,7 @@ def bootstrap(app) -> None:
 
 
 def init_app(app) -> None:
+    app.extensions["rubric_db_pool"] = _ConnectionPool()
     app.teardown_appcontext(close_db)
     app.cli.add_command(seed_demo)
     bootstrap(app)

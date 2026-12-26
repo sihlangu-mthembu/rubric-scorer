@@ -1,6 +1,7 @@
 """Rubric Scorer: a small full-stack web app where reviewers label AI responses against a rubric,
 and an admin sees inter-reviewer agreement and exports the results."""
 
+import hmac
 import os
 import secrets
 
@@ -16,6 +17,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         ADMIN_USERNAME=os.environ.get("ADMIN_USERNAME", "admin"),
         ADMIN_PASSWORD=os.environ.get("ADMIN_PASSWORD"),
         SEED_DEMO=os.environ.get("SEED_DEMO", "") == "1",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
     )
     if test_config:
         app.config.update(test_config)
@@ -35,8 +38,16 @@ def create_app(test_config: dict | None = None) -> Flask:
     def check_csrf():
         if request.method == "POST":
             token = session.get("csrf_token")
-            if not token or token != request.form.get("csrf_token"):
+            submitted = request.form.get("csrf_token", "")
+            if not token or not hmac.compare_digest(token, submitted):
                 abort(400, "Missing or invalid CSRF token")
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
 
     @app.context_processor
     def inject_csrf():

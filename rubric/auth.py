@@ -1,7 +1,9 @@
 """Registration, login and logout. Passwords are stored only as salted hashes."""
 
 import functools
+import secrets
 import sqlite3
+from urllib.parse import urlsplit
 
 from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -9,6 +11,14 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from .db import get_db
 
 bp = Blueprint("auth", __name__, url_prefix="/auth")
+
+
+def _is_safe_redirect(target: str) -> bool:
+    """Allow only clean relative paths on this host (block //, /\\, schemes, and CRLF)."""
+    if not target or any(ch in target for ch in ("\r", "\n", "\x00", "\\")):
+        return False
+    parsed = urlsplit(target)
+    return not parsed.scheme and not parsed.netloc and target.startswith("/") and not target.startswith("//")
 
 
 @bp.before_app_request
@@ -76,16 +86,13 @@ def login():
         if user is None or not check_password_hash(user["password_hash"], password):
             flash("Incorrect username or password.")
         else:
-            token = session.get("csrf_token")
             session.clear()                       # new session on login prevents session fixation
             session["user_id"] = user["id"]
-            if token:
-                session["csrf_token"] = token
+            session["csrf_token"] = secrets.token_hex(16)  # rotate CSRF token on authentication
             # Only follow `next` if it is a path on this site; otherwise a crafted link could
             # send the user to another website after login (an "open redirect").
             next_url = request.args.get("next", "")
-            is_local = next_url.startswith("/") and not next_url.startswith("//")
-            return redirect(next_url if is_local else url_for("index"))
+            return redirect(next_url if _is_safe_redirect(next_url) else url_for("index"))
     return render_template("auth/login.html")
 
 
